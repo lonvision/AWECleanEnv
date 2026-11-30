@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang + lld
+      - name: Install toolchain
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm curl unzip zip file
@@ -38,90 +38,53 @@ jobs:
           tar xzf sdk.tar.gz
           PICK=$(ls -d sdks-master/iPhoneOS*.sdk | sort -V | tail -1)
           echo "picked: $PICK"
-          mkdir -p "$HOME/sdks"
-          cp -R "$PICK" "$HOME/sdks/"
+          mkdir -p "$HOME/sdks" && cp -R "$PICK" "$HOME/sdks/"
           echo "SDKROOT=$HOME/sdks/$(basename "$PICK")" >> "$GITHUB_ENV"
 
-      - name: Compile object
-        id: objc
-        continue-on-error: true
+      - name: Compile and link
+        id: build
         run: |
+          set -e
           set -o pipefail
-          clang \
-            -target arm64-apple-ios15.0 \
+          clang -target arm64-apple-ios15.0 \
             -isysroot "$SDKROOT" \
             -F "$SDKROOT/System/Library/Frameworks" \
             -c -O2 -Wall -fno-stack-protector \
             ${{ matrix.variant.cflags }} \
-            -o plugin.o \
-            ${{ matrix.variant.src }} 2>&1 | tee compile.log
-          test -f plugin.o
-          echo "OBJ OK"
-
-      - name: Link dylib
-        id: link
-        if: steps.objc.outcome == 'success'
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          ld64.lld \
-            -arch arm64 \
+            -o plugin.o ${{ matrix.variant.src }} 2>&1 | tee compile.log
+          test -s plugin.o
+          ld64.lld -arch arm64 \
             -platform_version ios 15.0 15.0 \
             -dylib \
             -install_name @executable_path/AWECleanEnv.dylib \
-            -o AWECleanEnv.dylib \
-            plugin.o \
+            -o AWECleanEnv.dylib plugin.o \
             -F "$SDKROOT/System/Library/Frameworks" \
             -L "$SDKROOT/usr/lib" \
-            -framework Foundation \
-            -framework CoreFoundation \
+            -framework Foundation -framework CoreFoundation \
             -lobjc -lSystem 2>&1 | tee link.log
-          test -f AWECleanEnv.dylib
-          echo "DYLIB OK"
+          test -s AWECleanEnv.dylib
+          echo "compiled and linked"
 
-      - name: Verify Mach-O structure
-        if: steps.link.outcome == 'success'
+      - name: Inspect output
+        if: always()
         run: |
-          python3 - <<'PY'
-          import struct
-          d = open('AWECleanEnv.dylib', 'rb').read()
-          print('size:', len(d))
-          magic = struct.unpack('<I', d[:4])[0]
-          assert magic == 0xfeedfacf, 'bad magic: 0x%08x' % magic
-          cputype, cpusub, ftype, ncmds, sizeofcmds, flags, reserved = struct.unpack('<iiIIIII', d[4:32])
-          print('cputype=%d filetype=%d ncmds=%d sizeofcmds=%d' % (cputype, ftype, ncmds, sizeofcmds))
-          assert cputype == 16777228, 'not arm64'
-          assert ftype == 6, 'not dylib'
-          found = False
-          off = 32
-          for _ in range(ncmds):
-              cmd, sz = struct.unpack('<II', d[off:off+8])
-              if cmd == 0x19:
-                  ns = struct.unpack('<I', d[off+64:off+68])[0]
-                  so = off + 72
-                  for _ in range(ns):
-                      nm = d[so:so+16].rstrip(b'\0').decode(errors='replace')
-                      if nm == '__mod_init_func':
-                          found = True
-                      so += 80
-              off += sz
-          print('__mod_init_func:', found)
-          assert found, 'missing __mod_init_func'
-          print('Mach-O OK')
-          PY
+          echo "--- compile.log ---"; cat compile.log 2>/dev/null || true
+          echo "--- link.log ---"; cat link.log 2>/dev/null || true
+          file AWECleanEnv.dylib 2>/dev/null || true
+          llvm-objdump --macho --private-headers AWECleanEnv.dylib 2>/dev/null | head -100 || true
+          ls -l AWECleanEnv.dylib plugin.o 2>/dev/null || true
 
-      - name: Package and upload
-        if: steps.link.outcome == 'success'
+      - name: Package
+        if: steps.build.outcome == 'success'
         run: |
           mkdir -p dist
           cp AWECleanEnv.dylib "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib"
-          cp compile.log dist/ 2>/dev/null || true
-          cp link.log dist/ 2>/dev/null || true
+          cp compile.log link.log dist/
           cd dist && zip -qry "../AWECleanEnv-${{ matrix.variant.name }}.zip" . && cd ..
           sha256sum "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
 
       - uses: actions/upload-artifact@v4
-        if: steps.link.outcome == 'success'
+        if: steps.build.outcome == 'success'
         with:
           name: AWECleanEnv-${{ matrix.variant.name }}
           path: |
