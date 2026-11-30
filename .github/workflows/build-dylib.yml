@@ -1,0 +1,85 @@
+name: Build AWECleanEnv dylib
+
+on:
+  push:
+    paths:
+      - 'plugin/**'
+      - '.github/workflows/build-dylib.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: full
+            src: plugin/AWECleanEnv.m
+            flags: '-fobjc-arc -fmodules -framework Foundation'
+          - name: lite
+            src: plugin/AWECleanEnv_lite.m
+            flags: ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile ${{ matrix.variant.name }}
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          set -x
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -O2 \
+            -Wall \
+            -fno-stack-protector \
+            -install_name @executable_path/AWECleanEnv.dylib \
+            ${{ matrix.variant.flags }} \
+            -o AWECleanEnv.dylib \
+            ${{ matrix.variant.src }}
+
+      - name: Inspect Mach-O
+        run: |
+          file AWECleanEnv.dylib
+          otool -hv AWECleanEnv.dylib
+          otool -L AWECleanEnv.dylib
+          otool -l AWECleanEnv.dylib | grep -A2 -E '__mod_init_func|LC_BUILD_VERSION' || true
+          nm -g AWECleanEnv.dylib | head -30 || true
+
+      - name: Ad-hoc sign
+        run: |
+          codesign --force --sign - --timestamp=none AWECleanEnv.dylib
+          codesign -dv AWECleanEnv.dylib 2>&1 || true
+
+      - name: Verify structure
+        run: |
+          set -e
+          otool -hv AWECleanEnv.dylib | grep -q 'DYLIB' && echo "filetype DYLIB OK"
+          otool -l AWECleanEnv.dylib | grep -q '__mod_init_func' && echo "__mod_init_func OK"
+          # 确认 hook 用到的 ObjC runtime 符号已链接
+          otool -L AWECleanEnv.dylib | grep -q 'libobjc' && echo "libobjc linked OK"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp AWECleanEnv.dylib "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib"
+          cp plugin/Info.plist dist/ 2>/dev/null || true
+          cp plugin/troll.json dist/ 2>/dev/null || true
+          cd dist && zip -qry "../AWECleanEnv-${{ matrix.variant.name }}.zip" . && cd ..
+          shasum -a 256 "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AWECleanEnv-${{ matrix.variant.name }}
+          path: |
+            dist/AWECleanEnv-${{ matrix.variant.name }}.dylib
+            AWECleanEnv-${{ matrix.variant.name }}.zip
+            SHA256-${{ matrix.variant.name }}.txt
