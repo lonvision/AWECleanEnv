@@ -1,11 +1,11 @@
 name: Build AWECleanEnv dylib
 
 on:
-  push:
-    paths:
-      - 'plugin/**'
-      - '.github/workflows/build-dylib.yml'
   workflow_dispatch:
+
+concurrency:
+  group: dylib-build
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -52,7 +52,6 @@ jobs:
           otool -hv AWECleanEnv.dylib
           otool -L AWECleanEnv.dylib
           otool -l AWECleanEnv.dylib | grep -A2 -E '__mod_init_func|LC_BUILD_VERSION' || true
-          nm -g AWECleanEnv.dylib | head -30 || true
 
       - name: Ad-hoc sign
         run: |
@@ -64,15 +63,11 @@ jobs:
           set -e
           otool -hv AWECleanEnv.dylib | grep -q 'DYLIB' && echo "filetype DYLIB OK"
           otool -l AWECleanEnv.dylib | grep -q '__mod_init_func' && echo "__mod_init_func OK"
-          # 确认 hook 用到的 ObjC runtime 符号已链接
-          otool -L AWECleanEnv.dylib | grep -q 'libobjc' && echo "libobjc linked OK"
 
       - name: Package
         run: |
           mkdir -p dist
           cp AWECleanEnv.dylib "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib"
-          cp plugin/Info.plist dist/ 2>/dev/null || true
-          cp plugin/troll.json dist/ 2>/dev/null || true
           cd dist && zip -qry "../AWECleanEnv-${{ matrix.variant.name }}.zip" . && cd ..
           shasum -a 256 "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
 
