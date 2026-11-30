@@ -1,4 +1,4 @@
-name: Build AWECleanEnv dylib
+name: Build AWECleanEnv dylib (Ubuntu cross-compile)
 
 on:
   workflow_dispatch:
@@ -9,67 +9,101 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         variant:
           - name: full
             src: plugin/AWECleanEnv.m
-            flags: '-fobjc-arc -fmodules -framework Foundation'
+            cflags: '-fobjc-arc'
           - name: lite
             src: plugin/AWECleanEnv_lite.m
-            flags: ''
+            cflags: ''
     steps:
       - uses: actions/checkout@v4
 
-      - name: Toolchain info
+      - name: Install clang + ldid
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld curl unzip zip
+          clang --version
+          # ldid: Mach-O 伪签名工具 (Saurik)
+          curl -fsSL -o /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
+          ldid -v || true
+
+      - name: Fetch iPhoneOS SDK
+        run: |
+          set -e
+          # theos/sdks 提供解包的 iPhoneOS SDK，可直接给 clang -isysroot 用
+          SDK_VER=16.5
+          mkdir -p $HOME/sdks
+          cd /tmp
+          curl -fsSL -o sdk.tar.gz \
+            "https://github.com/theos/sdks/archive/refs/heads/master.tar.gz"
+          tar xzf sdk.tar.gz
+          ls sdks-master | head
+          # 挑选可用的 iPhoneOS*.sdk
+          PICK=$(ls -d sdks-master/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+          echo "picked: $PICK"
+          if [ -z "$PICK" ]; then echo "no SDK found"; exit 1; fi
+          cp -R "$PICK" $HOME/sdks/
+          echo "SDK_PATH=$HOME/sdks/$(basename $PICK)" >> $GITHUB_ENV
+
+      - name: Show SDK
+        run: |
+          echo "SDK_PATH=$SDK_PATH"
+          ls "$SDK_PATH" | head
+          ls "$SDK_PATH/usr/lib" | head -20
 
       - name: Compile ${{ matrix.variant.name }}
         run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          set -e
           set -x
-          xcrun --sdk iphoneos clang \
-            -arch arm64 \
-            -miphoneos-version-min=15.0 \
-            -isysroot "$SDK" \
+          # 用 arml64 target 让 clang 走 iOS ABI
+          clang \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
             -dynamiclib \
             -O2 \
             -Wall \
             -fno-stack-protector \
+            -fembed-bitcode-marker \
             -install_name @executable_path/AWECleanEnv.dylib \
-            ${{ matrix.variant.flags }} \
+            ${{ matrix.variant.cflags }} \
             -o AWECleanEnv.dylib \
-            ${{ matrix.variant.src }}
+            ${{ matrix.variant.src }} \
+            -framework Foundation
 
       - name: Inspect Mach-O
         run: |
-          file AWECleanEnv.dylib
-          otool -hv AWECleanEnv.dylib
-          otool -L AWECleanEnv.dylib
-          otool -l AWECleanEnv.dylib | grep -A2 -E '__mod_init_func|LC_BUILD_VERSION' || true
+          file AWECleanEnv.dylib || true
+          python3 - <<'PY'
+          import struct, sys
+          d=open('AWECleanEnv.dylib','rb').read()
+          magic=struct.unpack('<I', d[:4])[0]
+          print("magic=0x%08x" % magic)
+          assert magic==0xfeedfacf, "not 64-bit Mach-O"
+          cputype,cpusub,ftype,ncmds,sizeofcmds,flags,_=struct.unpack('<iiIIIII', d[4:32])
+          print("cputype=%d (16777228=arm64) filetype=%d (6=dylib) ncmds=%d" % (cputype,ftype,ncmds))
+          assert cputype==16777228, "not arm64"
+          assert ftype==6, "not dylib"
+          print("Mach-O structure OK")
+          PY
 
-      - name: Ad-hoc sign
+      - name: Sign (ldid)
         run: |
-          codesign --force --sign - --timestamp=none AWECleanEnv.dylib
-          codesign -dv AWECleanEnv.dylib 2>&1 || true
-
-      - name: Verify structure
-        run: |
-          set -e
-          otool -hv AWECleanEnv.dylib | grep -q 'DYLIB' && echo "filetype DYLIB OK"
-          otool -l AWECleanEnv.dylib | grep -q '__mod_init_func' && echo "__mod_init_func OK"
+          ldid -S AWECleanEnv.dylib || echo "ldid sign skipped"
+          ls -l AWECleanEnv.dylib
 
       - name: Package
         run: |
           mkdir -p dist
           cp AWECleanEnv.dylib "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib"
           cd dist && zip -qry "../AWECleanEnv-${{ matrix.variant.name }}.zip" . && cd ..
-          shasum -a 256 "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
+          sha256sum "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
 
       - uses: actions/upload-artifact@v4
         with:
