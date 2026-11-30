@@ -23,13 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang + ldid
+      - name: Install toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld curl unzip zip file
+          sudo apt-get install -y -qq clang lld llvm curl unzip zip file
+          echo "--- version info ---"
           clang --version | head -3
-          curl -fsSL -o /tmp/ldid https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 || true
-          if [ -s /tmp/ldid ]; then sudo mv /tmp/ldid /usr/local/bin/ldid; sudo chmod +x /usr/local/bin/ldid; ldid -v || true; fi
+          which ld64.lld ld.lld lld || true
+          ld64.lld --version || true
 
       - name: Fetch iPhoneOS SDK
         run: |
@@ -37,83 +38,115 @@ jobs:
           cd /tmp
           curl -fsSL -o sdk.tar.gz https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
           tar xzf sdk.tar.gz
-          echo "--- available SDKs ---"
           ls -d sdks-master/iPhoneOS*.sdk
           PICK=$(ls -d sdks-master/iPhoneOS*.sdk | sort -V | tail -1)
           echo "picked: $PICK"
-          mkdir -p $HOME/sdks
-          cp -R "$PICK" $HOME/sdks/
+          mkdir -p $HOME/sdks && cp -R "$PICK" $HOME/sdks/
           echo "SDKROOT=$HOME/sdks/$(basename $PICK)" >> $GITHUB_ENV
 
       - name: Show SDK layout
         run: |
           echo "SDKROOT=$SDKROOT"
           ls "$SDKROOT"
-          echo "--- Foundation headers ---"
-          ls "$SDKROOT/System/Library/Frameworks/Foundation.framework/Headers" 2>/dev/null | head -5 || echo "no Foundation headers"
-          echo "--- libobjc ---"
-          ls "$SDKROOT/usr/lib/libobjc"* 2>/dev/null || echo "no libobjc stub"
+          echo "--- tbd stubs ---"
+          ls "$SDKROOT/usr/lib/" | head -20
 
-      - name: Compile ${{ matrix.variant.name }}
+      - name: Compile object (${{ matrix.variant.name }})
+        id: objc
+        continue-on-error: true
         run: |
           set -x
           clang \
             -target arm64-apple-ios15.0 \
             -isysroot "$SDKROOT" \
             -F "$SDKROOT/System/Library/Frameworks" \
-            -dynamiclib \
-            -O2 \
-            -Wall \
-            -fno-stack-protector \
-            -Wno-deprecated-declarations \
-            -install_name @executable_path/AWECleanEnv.dylib \
+            -c -O2 -Wall -fno-stack-protector \
             ${{ matrix.variant.cflags }} \
-            -o AWECleanEnv.dylib \
+            -o plugin.o \
             ${{ matrix.variant.src }} \
+            2>&1 | tee compile.log
+          test -f plugin.o && echo "OBJ OK"
+
+      - name: Link dylib via ld64.lld
+        id: link
+        if: steps.objc.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -x
+          LLD=$(which ld64.lld || echo /usr/lib/llvm-*/bin/ld64.lld)
+          $LLD \
+            -arch arm64 \
+            -platform_version ios 15.0 15.0 \
+            -dylib \
+            -install_name @executable_path/AWECleanEnv.dylib \
+            -o AWECleanEnv.dylib \
+            plugin.o \
+            -F "$SDKROOT/System/Library/Frameworks" \
+            -L "$SDKROOT/usr/lib" \
             -framework Foundation \
             -framework CoreFoundation \
-            -lobjc
-          echo "EXIT=$?"
-          ls -l AWECleanEnv.dylib
+            -lobjc -lSystem \
+            2>&1 | tee link.log
+          test -f AWECleanEnv.dylib && echo "DYLIB OK"
+
+      - name: Report failure details to issue
+        if: failure() || steps.objc.outcome == 'failure' || steps.link.outcome == 'failure'
+        run: |
+          {
+            echo "### build failure: ${{ matrix.variant.name }}"
+            echo ""
+            echo '```'
+            echo "--- SDKROOT ---"; echo "$SDKROOT"
+            echo "--- compile.log ---"; cat compile.log 2>/dev/null | tail -60
+            echo "--- link.log ---"; cat link.log 2>/dev/null | tail -60
+            echo '```'
+          } > report.md
+          python3 - <<'PY'
+          import json, os, urllib.request
+          body = open('report.md').read()
+          tok = os.environ['GITHUB_TOKEN']
+          data = json.dumps({"title": "CI build failure log", "body": body}).encode()
+          req = urllib.request.Request(
+              "https://api.github.com/repos/%s/issues" % os.environ['GITHUB_REPOSITORY'],
+              data=data, method="POST",
+              headers={"Authorization": "token "+tok,
+                       "Accept": "application/vnd.github+json",
+                       "Content-Type": "application/json"})
+          with urllib.request.urlopen(req) as r:
+              print("issue created:", r.status)
+          PY
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Inspect Mach-O
+        if: steps.link.outcome == 'success'
         run: |
           python3 - <<'PY'
           import struct
           d=open('AWECleanEnv.dylib','rb').read()
           print("size:", len(d))
           magic=struct.unpack('<I', d[:4])[0]
-          print("magic=0x%08x" % magic)
-          assert magic==0xfeedfacf, "not 64-bit Mach-O"
+          assert magic==0xfeedfacf, "magic 0x%08x" % magic
           cputype,cpusub,ftype,ncmds,sizeofcmds,flags,_=struct.unpack('<iiIIIII', d[4:32])
           print("cputype=%d filetype=%d ncmds=%d" % (cputype,ftype,ncmds))
-          assert cputype==16777228, "not arm64"
-          assert ftype==6, "not dylib"
-          # 检查 __mod_init_func（构造函数表）
-          off=32; found_init=False; found_build=False
+          assert cputype==16777228 and ftype==6
+          off=32; init=False
           for _ in range(ncmds):
               cmd,sz=struct.unpack('<II', d[off:off+8])
               if cmd==0x19:
-                  nsects=struct.unpack('<I', d[off+64:off+68])[0]
-                  so=off+72
-                  for _ in range(nsects):
-                      name=d[so:so+16].rstrip(b'\x00').decode(errors='replace')
-                      if name=='__mod_init_func': found_init=True
+                  ns=struct.unpack('<I', d[off+64:off+68])[0]; so=off+72
+                  for _ in range(ns):
+                      nm=d[so:so+16].rstrip(b'\x00').decode(errors='replace')
+                      if nm=='__mod_init_func': init=True
                       so+=80
-              if cmd==0x32: found_build=True
               off+=sz
-          print("__mod_init_func:", found_init)
-          print("LC_BUILD_VERSION:", found_build)
-          assert found_init, "missing __mod_init_func"
-          print("Mach-O structure OK")
+          print("__mod_init_func:", init)
+          assert init
+          print("Mach-O OK")
           PY
 
-      - name: Sign (ldid)
-        run: |
-          if command -v ldid >/dev/null; then ldid -S AWECleanEnv.dylib && echo "ldid signed"; else echo "ldid unavailable, skip"; fi
-          ls -l AWECleanEnv.dylib
-
       - name: Package
+        if: steps.link.outcome == 'success'
         run: |
           mkdir -p dist
           cp AWECleanEnv.dylib "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib"
@@ -121,6 +154,7 @@ jobs:
           sha256sum "dist/AWECleanEnv-${{ matrix.variant.name }}.dylib" | tee SHA256-${{ matrix.variant.name }}.txt
 
       - uses: actions/upload-artifact@v4
+        if: steps.link.outcome == 'success'
         with:
           name: AWECleanEnv-${{ matrix.variant.name }}
           path: |
